@@ -342,9 +342,23 @@ async function getSessionDetails(entry) {
     const res = await proxyRequest(entry.port, "/api/sessions/default", "GET", null, {}, 2500);
     if (res.status >= 200 && res.status < 300) {
       const parsed = JSON.parse(res.body.toString("utf8"));
-      const liveStatus = parsed.status || "STARTING";
-      const me = parsed.me || null;
-      const phoneDigits = extractPhoneDigits(me?.id);
+      let liveStatus = parsed.status || "STARTING";
+      let me = parsed.me || null;
+      let phoneDigits = extractPhoneDigits(me?.id);
+
+      // Auto-heal paired sessions that transiently dropped to FAILED or STOPPED
+      if ((liveStatus === "FAILED" || liveStatus === "STOPPED") && entry.phone) {
+        await resetAndStartSession(entry);
+        try {
+          const retryRes = await proxyRequest(entry.port, "/api/sessions/default", "GET", null, {}, 2500);
+          if (retryRes.status >= 200 && retryRes.status < 300) {
+            const retryParsed = JSON.parse(retryRes.body.toString("utf8"));
+            liveStatus = retryParsed.status || liveStatus;
+            me = retryParsed.me || me;
+            phoneDigits = extractPhoneDigits(me?.id) || entry.phone;
+          }
+        } catch {}
+      }
 
       if (liveStatus === "WORKING" && phoneDigits) {
         const conflict = await checkPhoneConflict(entry, phoneDigits);
