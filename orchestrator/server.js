@@ -143,6 +143,15 @@ async function resetAndStartSession(entry) {
   } catch {}
 }
 
+async function isPortResponsive(port) {
+  try {
+    const res = await proxyRequest(port, "/api/sessions/default", "GET", null, {}, 1200);
+    return res.status > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function ensureContainer(sessionId, label, webhookUrl, owner) {
   const cleanOwner = String(owner || "").trim().toLowerCase();
   if (!cleanOwner || !cleanOwner.includes("@")) {
@@ -152,21 +161,37 @@ async function ensureContainer(sessionId, label, webhookUrl, owner) {
   }
 
   const reg = readRegistry();
-  const safeId = sanitizeSessionName(sessionId);
+  let safeId = sanitizeSessionName(sessionId);
   let entry = reg[safeId];
 
+  // Prevent container sprawl: if requested session doesn't exist yet, reuse any existing UNPAIRED (!phone) session for this owner
   if (!entry) {
-    const port = allocatePort(reg);
-    entry = {
-      name: safeId,
-      label: label || safeId,
-      owner: cleanOwner,
-      phone: "",
-      port,
-      createdAt: new Date().toISOString(),
-    };
-    reg[safeId] = entry;
-    writeRegistry(reg);
+    const existingUnpaired = Object.values(reg).find(
+      (e) => (e.owner || "").trim().toLowerCase() === cleanOwner && !e.phone
+    );
+    if (existingUnpaired) {
+      entry = existingUnpaired;
+      safeId = existingUnpaired.name;
+      if (label && label !== safeId && entry.label !== label) {
+        entry.label = label;
+        reg[safeId] = entry;
+        writeRegistry(reg);
+      }
+    } else {
+      const port = allocatePort(reg);
+      entry = {
+        name: safeId,
+        label: label || safeId,
+        owner: cleanOwner,
+        phone: "",
+        port,
+        createdAt: new Date().toISOString(),
+        plan: "UNLIMITED",
+        quota: "UNLIMITED",
+      };
+      reg[safeId] = entry;
+      writeRegistry(reg);
+    }
   } else {
     const existingOwner = String(entry.owner || "").trim().toLowerCase();
     if (!existingOwner || existingOwner !== cleanOwner) {
@@ -179,6 +204,11 @@ async function ensureContainer(sessionId, label, webhookUrl, owner) {
       reg[safeId] = entry;
       writeRegistry(reg);
     }
+  }
+
+  // Fast path: if container port is already responding over HTTP, skip expensive `docker inspect` CLI call
+  if (await isPortResponsive(entry.port)) {
+    return entry;
   }
 
   const containerName = `pokobot_waha_${safeId}`;
@@ -207,10 +237,16 @@ async function ensureContainer(sessionId, label, webhookUrl, owner) {
       containerName,
       "--restart",
       "unless-stopped",
+      "--memory",
+      "256m",
+      "--memory-swap",
+      "512m",
       "-p",
       `127.0.0.1:${entry.port}:3000`,
       "-v",
       `${sessionVol}:/app/.sessions`,
+      "-e",
+      "NODE_OPTIONS=--max-old-space-size=192",
       "-e",
       "WHATSAPP_API_HOSTNAME=0.0.0.0",
       "-e",
@@ -818,6 +854,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, err.statusCode || 500, { error: err.message || "Internal orchestrator error" });
   }
 });
+
+async function pruneAbandonedUnpairedSessions() {
+  try {
+    const reg = readRegistry();
+    const now = Date.now();
+    for (const entry of Object.values(reg)) {
+      if (!entry || entry.phone) continue;
+      const ageMs = now - new Date(entry.createdAt || 0).getTime();
+      if (ageMs < 20 * 60 * 1000) continue; // give 20 mins for active QR scan
+      const details = await getSessionDetails(entry);
+      if (details.status !== "WORKING" && !details.me?.id) {
+        console.log(`[Auto-GC] Removing abandoned unpaired container: ${entry.name}`);
+        await destroySessionContainer(entry.name);
+      }
+    }
+  } catch {}
+}
+
+setInterval(pruneAbandonedUnpairedSessions, 5 * 60 * 1000);
+setTimeout(pruneAbandonedUnpairedSessions, 15000);
 
 server.listen(PORT, HOST, () => {
   console.log(`[PokoBot Multi-WAHA Orchestrator] listening on ${HOST}:${PORT}`);
