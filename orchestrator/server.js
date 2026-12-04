@@ -238,15 +238,25 @@ async function ensureContainer(sessionId, label, webhookUrl, owner) {
       "--restart",
       "unless-stopped",
       "--memory",
-      "256m",
+      "192m",
       "--memory-swap",
-      "512m",
+      "192m",
       "-p",
       `127.0.0.1:${entry.port}:3000`,
       "-v",
       `${sessionVol}:/app/.sessions`,
       "-e",
-      "NODE_OPTIONS=--max-old-space-size=192",
+      "NODE_OPTIONS=--max-old-space-size=128",
+      "-e",
+      "OTEL_SDK_DISABLED=true",
+      "-e",
+      "WAHA_TELEMETRY_DISABLED=true",
+      "-e",
+      "WHATSAPP_SWAGGER_ENABLED=false",
+      "-e",
+      "WAHA_DASHBOARD_ENABLED=false",
+      "-e",
+      "WAHA_LOG_LEVEL=warn",
       "-e",
       "WHATSAPP_API_HOSTNAME=0.0.0.0",
       "-e",
@@ -886,9 +896,25 @@ async function pruneAbandonedUnpairedSessions() {
   } catch {}
 }
 
+async function bootRegisteredSessions() {
+  try {
+    const reg = readRegistry();
+    for (const entry of Object.values(reg)) {
+      if (!entry || !entry.owner || !entry.phone) continue;
+      try {
+        await ensureContainer(entry.name, entry.label, undefined, entry.owner);
+        await new Promise((r) => setTimeout(r, 3000));
+      } catch (e) {
+        console.error(`[Boot] Failed starting ${entry.name}:`, e.message);
+      }
+    }
+  } catch {}
+}
+
 setInterval(pruneAbandonedUnpairedSessions, 5 * 60 * 1000);
 setTimeout(pruneAbandonedUnpairedSessions, 15000);
 
 server.listen(PORT, HOST, () => {
   console.log(`[PokoBot Multi-WAHA Orchestrator] listening on ${HOST}:${PORT}`);
+  setTimeout(bootRegisteredSessions, 1000);
 });
