@@ -347,27 +347,25 @@ async function checkPhoneConflict(currentEntry, phoneDigits) {
   return null;
 }
 
+const lastAutoHealAt = new Map();
+
 async function getSessionDetails(entry) {
   try {
-    const res = await proxyRequest(entry.port, "/api/sessions/default", "GET", null, {}, 2500);
+    const res = await proxyRequest(entry.port, "/api/sessions/default", "GET", null, {}, 2000);
     if (res.status >= 200 && res.status < 300) {
       const parsed = JSON.parse(res.body.toString("utf8"));
-      let liveStatus = parsed.status || "STARTING";
-      let me = parsed.me || null;
-      let phoneDigits = extractPhoneDigits(me?.id);
+      const liveStatus = parsed.status || "STARTING";
+      const me = parsed.me || null;
+      const phoneDigits = extractPhoneDigits(me?.id);
 
-      // Auto-heal paired sessions that transiently dropped to FAILED or STOPPED
+      // Non-blocking background auto-heal with 5-minute cooldown so requests never hang on dead/unlinked sessions
       if ((liveStatus === "FAILED" || liveStatus === "STOPPED") && entry.phone) {
-        await resetAndStartSession(entry);
-        try {
-          const retryRes = await proxyRequest(entry.port, "/api/sessions/default", "GET", null, {}, 2500);
-          if (retryRes.status >= 200 && retryRes.status < 300) {
-            const retryParsed = JSON.parse(retryRes.body.toString("utf8"));
-            liveStatus = retryParsed.status || liveStatus;
-            me = retryParsed.me || me;
-            phoneDigits = extractPhoneDigits(me?.id) || entry.phone;
-          }
-        } catch {}
+        const now = Date.now();
+        const prev = lastAutoHealAt.get(entry.name) || 0;
+        if (now - prev > 5 * 60 * 1000) {
+          lastAutoHealAt.set(entry.name, now);
+          resetAndStartSession(entry).catch(() => {});
+        }
       }
 
       if (liveStatus === "WORKING" && phoneDigits) {
@@ -437,12 +435,20 @@ function sendJson(res, status, data) {
 
 async function resolveSessionEntry(reg, requestedSession, ownerFilter) {
   const sanitized = sanitizeSessionName(requestedSession || "default");
+  const checked = new Map();
+  const checkOnce = async (e) => {
+    if (checked.has(e.name)) return checked.get(e.name);
+    const d = await getSessionDetails(e);
+    checked.set(e.name, d);
+    return d;
+  };
+
   let entry = reg[sanitized];
 
   // 1. If explicit entry found and belongs to owner, check if it is WORKING
   if (entry && (entry.owner || "").toLowerCase() === ownerFilter) {
     try {
-      const details = await getSessionDetails(entry);
+      const details = await checkOnce(entry);
       if (details.status === "WORKING") {
         return { entry, details };
       }
@@ -457,7 +463,7 @@ async function resolveSessionEntry(reg, requestedSession, ownerFilter) {
   for (const candidate of ownerEntries) {
     if (candidate.name === sanitized) continue;
     try {
-      const details = await getSessionDetails(candidate);
+      const details = await checkOnce(candidate);
       if (details.status === "WORKING") {
         return { entry: candidate, details };
       }
@@ -466,13 +472,13 @@ async function resolveSessionEntry(reg, requestedSession, ownerFilter) {
 
   // 3. Fallback to requested entry if owned by user
   if (entry && (entry.owner || "").toLowerCase() === ownerFilter) {
-    const details = await getSessionDetails(entry);
+    const details = await checkOnce(entry);
     return { entry, details };
   }
 
   // 4. Fallback to first entry owned by user
   if (ownerEntries.length > 0) {
-    const details = await getSessionDetails(ownerEntries[0]);
+    const details = await checkOnce(ownerEntries[0]);
     return { entry: ownerEntries[0], details };
   }
 
@@ -738,17 +744,20 @@ const server = http.createServer(async (req, res) => {
     if (chatsMatch && req.method === "GET") {
       const safeId = sanitizeSessionName(decodeURIComponent(chatsMatch[1]));
       const reg = readRegistry();
-      const { entry } = await resolveSessionEntry(reg, safeId, ownerFilter);
-      if (!entry) {
+      const { entry, details } = await resolveSessionEntry(reg, safeId, ownerFilter);
+      if (!entry || (details && details.status !== "WORKING")) {
         return sendJson(res, 200, []);
       }
       const limit = Math.min(Number(parsedUrl.searchParams.get("limit")) || 10, 50);
       try {
-        const chatsRes = await proxyRequest(entry.port, `/api/default/chats?limit=${limit}`, "GET");
-        res.writeHead(chatsRes.status, {
-          "Content-Type": chatsRes.headers["content-type"] || "application/json",
-        });
-        return res.end(chatsRes.body);
+        const chatsRes = await proxyRequest(entry.port, `/api/default/chats?limit=${limit}`, "GET", null, {}, 3500);
+        if (chatsRes.status >= 200 && chatsRes.status < 300) {
+          res.writeHead(chatsRes.status, {
+            "Content-Type": chatsRes.headers["content-type"] || "application/json",
+          });
+          return res.end(chatsRes.body);
+        }
+        return sendJson(res, 200, []);
       } catch {
         return sendJson(res, 200, []);
       }
