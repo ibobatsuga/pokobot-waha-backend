@@ -711,6 +711,16 @@ const server = http.createServer(async (req, res) => {
           }
           if (parsed.status === "FAILED" || parsed.status === "STOPPED") {
             await resetAndStartSession(entry);
+            try {
+              const afterStart = await proxyRequest(entry.port, "/api/sessions/default", "GET", null, {}, 1500);
+              const afterParsed = JSON.parse(afterStart.body.toString("utf8"));
+              if (afterParsed.status === "FAILED") {
+                await proxyRequest(entry.port, "/api/sessions/default/logout", "POST", null, {}, 3000).catch(() => {});
+                await new Promise((r) => setTimeout(r, 300));
+                await proxyRequest(entry.port, "/api/sessions/default/start", "POST", null, {}, 3000).catch(() => {});
+                await new Promise((r) => setTimeout(r, 500));
+              }
+            } catch {}
           }
         }
       } catch {}
