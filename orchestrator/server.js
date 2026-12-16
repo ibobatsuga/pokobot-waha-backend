@@ -320,7 +320,12 @@ function proxyRequest(port, targetPath, method = "GET", bodyBuffer = null, extra
   });
 }
 
-async function checkPhoneConflict(currentEntry, phoneDigits) {
+const PEER_WAHA_URLS = (process.env.PEER_WAHA_URLS || "")
+  .split(",")
+  .map((u) => u.trim().replace(/\/+$/, ""))
+  .filter((u) => u && /^https?:\/\//i.test(u));
+
+async function checkPhoneConflict(currentEntry, phoneDigits, checkPeers = false) {
   if (!phoneDigits) return null;
   const reg = readRegistry();
   const currentOwner = String(currentEntry.owner || "").toLowerCase();
@@ -344,6 +349,31 @@ async function checkPhoneConflict(currentEntry, phoneDigits) {
       // Other container offline
     }
   }
+
+  if (checkPeers && PEER_WAHA_URLS.length > 0) {
+    for (const peerUrl of PEER_WAHA_URLS) {
+      try {
+        const resp = await fetch(`${peerUrl}/api/system-status`, {
+          headers: INTERNAL_KEY ? { "X-Api-Key": INTERNAL_KEY } : {},
+          signal: AbortSignal.timeout(2500),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const devs = Array.isArray(data?.devices) ? data.devices : [];
+          for (const d of devs) {
+            const otherOwner = String(d?.owner || "").toLowerCase();
+            const otherPhone = extractPhoneDigits(d?.phone);
+            if (otherOwner && otherOwner !== currentOwner && d?.status === "WORKING" && otherPhone === phoneDigits) {
+              return d;
+            }
+          }
+        }
+      } catch {
+        // Ignore peer lookup failures
+      }
+    }
+  }
+
   return null;
 }
 
@@ -369,7 +399,7 @@ async function getSessionDetails(entry) {
       }
 
       if (liveStatus === "WORKING" && phoneDigits) {
-        const conflict = await checkPhoneConflict(entry, phoneDigits);
+        const conflict = await checkPhoneConflict(entry, phoneDigits, entry.phone !== phoneDigits);
         if (conflict) {
           // Immediately disconnect and purge duplicate phone session on the newer/conflicting tenant
           await proxyRequest(entry.port, "/api/sessions/default/logout", "POST").catch(() => {});
@@ -540,13 +570,16 @@ const server = http.createServer(async (req, res) => {
       connected_number: phoneDigits || null,
       push_name: primary?.me?.pushName || null,
       working_count: working.length,
-      devices: working.map((w) => ({
-        name: w.name,
-        label: w.label,
-        phone: w.phone ? `+${w.phone}` : null,
-        owner: w.owner,
-        status: w.status,
-      })),
+      devices: working.map((w) => {
+        const digits = w.phone || extractPhoneDigits(w.me?.id);
+        return {
+          name: w.name,
+          label: w.label,
+          phone: digits ? `+${digits}` : null,
+          owner: w.owner,
+          status: w.status,
+        };
+      }),
     });
   }
 
